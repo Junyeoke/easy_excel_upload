@@ -1,7 +1,7 @@
 // ExcelUploadEngineService.java
 package com.steg.lit.service;
 
-import com.steg.lit.repository.ExcelUploadEngineRepository;  // 추�?
+import com.steg.lit.repository.ExcelUploadEngineRepository;  // 추가 의존성
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,13 +14,13 @@ import java.util.*;
 /**
  * =====================================================================
  * [ExcelUploadEngineService]
- * ??��: ?��? ?�로??관??모든 비즈?�스 로직???�당?�니??
- *   - ?��? ?�일 ?�싱 / ?� �?추출
- *   - 계층??Cascade INSERT / UPSERT 처리
- *   - Batch ?�행 / ?�류 추적 / ?�류 리포???�성
- *   - Pre/Post/Row SQL ?�행
- *   - JSON ?�싱 / 직렬??
- *   - Base64 ?�코??�?문자???�틸
+ * 엑셀 업로드 처리에 필요한 비즈니스 로직을 담당합니다.
+ *   - 엑셀 파일 파싱 및 셀 값 추출
+ *   - 계층형 데이터 INSERT 및 UPSERT 처리
+ *   - 배치 실행, 오류 추적 및 오류 리포트 생성
+ *   - Pre-SQL, Post-SQL, Row-SQL 실행
+ *   - JSON 파싱 및 직렬화
+ *   - Base64 디코딩 및 문자열 처리
  * =====================================================================
  */
 @Service
@@ -102,18 +102,18 @@ public class ExcelUploadEngineService {
     }
 
     // =====================================================================
-    // 1. ?��? ?�일 ?�싱 ?�틸
+    // 1. 엑셀 파일 파싱
     // =====================================================================
 
     /**
-     * Cell ?�??문자??반환 (POI 버전 ?�환)
+     * POI 버전에 관계없이 셀 타입을 문자열로 반환합니다.
      *
-     * ??[Fix] 기존 ?�일 메서??캐싱 버그 ?�정
-     * - ?�상/?�식???�는 ?�?� ?��? 구현 ?�래?��? ?��? ???�음
-     *   (XSSFCell, XSSFFormulaEvaluatingCell ??
-     * - �?번째 ?� ?�래?�로 캐싱??Method�??�른 ?�래???�스?�스??invoke?�면
-     *   IllegalArgumentException 발생 ??catch?�서 "BLANK" 반환 ??�?무시
-     * - ?�래?�별�?Method�?캐싱?�도�??�정
+     * 셀 구현 클래스별로 getCellType 메서드를 캐싱합니다.
+     * 일반 셀과 수식 평가에 쓰이는 셀은 구현 클래스가 다를 수 있습니다.
+     * 예를 들어 XSSFCell과 수식 평가용 셀은 각각 다른 클래스입니다.
+     * 한 클래스에서 가져온 메서드를 다른 클래스의 인스턴스에 호출하면
+     * IllegalArgumentException이 발생해 셀을 BLANK로 잘못 처리할 수 있습니다.
+     * 클래스별 캐시로 서로 다른 셀 구현의 메서드를 구분합니다.
      */
     private final java.util.concurrent.ConcurrentHashMap<String, java.lang.reflect.Method>
         _cellTypeMethodCache = new java.util.concurrent.ConcurrentHashMap<>();
@@ -140,13 +140,13 @@ public class ExcelUploadEngineService {
     }
 
     /**
-     * ?� �?문자??반환
+     * 셀 값을 문자열로 반환합니다.
      *
-     * ??[Fix] ?�상/배경???� ?�식 강화
-     * - getCellTypeStr 캐싱 버그 ?�정?�로 ?�식 ?� ?�???�상 ?�식
-     * - DataFormatter �?추�? ?�백?�로 ?�용??커스?� ?�자 ?�맷
-     *   ([Red]0, [??]#,##0 ?????�용???�??�?추출 가??
-     * - 리치?�스??글?�별 ?�상) ?�??getStringCellValue()�??�스???�상 반환
+     * 숫자 셀은 날짜 형식을 먼저 확인하고, 그 외에는 DataFormatter로 표시값을 읽습니다.
+     * 수식 셀은 수식을 평가한 결과를 사용합니다.
+     * 숫자 표시 형식에 색상 코드가 포함된 경우 표시값에서 제거합니다.
+     * 예를 들어 [Red]0 형식에서 [Red] 접두사를 제거합니다.
+     * 리치 텍스트 셀은 글자별 서식 없이 텍스트만 반환합니다.
      */
     public String getCellValue(org.apache.poi.ss.usermodel.Cell cell) {
         if (cell == null) return "";
@@ -154,7 +154,7 @@ public class ExcelUploadEngineService {
             String typeStr = getCellTypeStr(cell);
 
             if ("STRING".equals(typeStr)) {
-                // 리치?�스??글?�별 ?�상 ?�용)??getStringCellValue()�?plain text 반환
+                // 리치 텍스트 셀에서 글자별 서식을 제외한 텍스트를 반환합니다.
                 return cell.getStringCellValue();
             }
 
@@ -163,14 +163,14 @@ public class ExcelUploadEngineService {
                     return new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(cell.getDateCellValue());
                 }
                 double dVal = cell.getNumericCellValue();
-                // ??커스?� ?�자 ?�맷([Red]0 ?????�용???�: DataFormatter�??�시�??�기 ??
-                //    ?�자�?추출 ?�도, ?�패?�면 ?�시 ?�자�??�용
+                // 사용자 지정 숫자 형식은 DataFormatter로 표시값을 읽습니다.
+                // 표시값을 사용하기 어려우면 원래 숫자 값을 문자열로 반환합니다.
                 try {
                     org.apache.poi.ss.usermodel.DataFormatter df =
                         new org.apache.poi.ss.usermodel.DataFormatter();
                     String formatted = df.formatCellValue(cell).trim();
                     if (!formatted.isEmpty() && !"0".equals(formatted)) {
-                        // ?�맷 문자?�에???�상 코드([Red],[Blue] ?? ?�거 ??반환
+                        // 표시값 앞의 색상 코드([Red], [Blue] 등)를 제거합니다.
                         formatted = formatted.replaceAll("^\\[.*?\\]", "").trim();
                         if (!formatted.isEmpty()) return formatted;
                     }
@@ -182,7 +182,7 @@ public class ExcelUploadEngineService {
             if ("BOOLEAN".equals(typeStr)) return String.valueOf(cell.getBooleanCellValue());
 
             if ("FORMULA".equals(typeStr)) {
-                // ??FormulaEvaluator�??�식 결과값을 직접 ?��?
+                // FormulaEvaluator로 수식의 결과값을 계산합니다.
                 try {
                     org.apache.poi.ss.usermodel.FormulaEvaluator evaluator =
                         cell.getSheet().getWorkbook().getCreationHelper().createFormulaEvaluator();
@@ -199,7 +199,7 @@ public class ExcelUploadEngineService {
                     }
                     if ("STRING".equals(evalType)  || "1".equals(evalType)) return evaluated.getStringValue();
                     if ("BOOLEAN".equals(evalType) || "4".equals(evalType)) return String.valueOf(evaluated.getBooleanValue());
-                    // ?��? ?�에???�??불명?�하�?DataFormatter�?마�?�??�도
+                    // 다른 타입의 결과는 DataFormatter로 표시값을 읽습니다.
                     try {
                         org.apache.poi.ss.usermodel.DataFormatter df =
                             new org.apache.poi.ss.usermodel.DataFormatter();
@@ -208,7 +208,7 @@ public class ExcelUploadEngineService {
                     } catch (Throwable ignore) {}
                     return "";
                 } catch (Throwable evalEx) {
-                    // FormulaEvaluator ?�패 ???�시값으�??�백
+                    // 수식 평가가 실패하면 캐시된 결과값을 사용합니다.
                     try { return cell.getStringCellValue(); } catch (Throwable ig) {}
                     try {
                         double v = cell.getNumericCellValue();
@@ -245,7 +245,7 @@ public class ExcelUploadEngineService {
     }
 
     // =====================================================================
-    // 2. 계층??Cascade INSERT / UPSERT (?�심 로직)
+    // 2. 계층형 데이터 INSERT 및 UPSERT
     // =====================================================================
 
     @SuppressWarnings("unchecked")
@@ -258,7 +258,7 @@ public class ExcelUploadEngineService {
             boolean keepEmptyValues
     ) throws Exception {
 
-        // ?�재 alias???�당?�는 struct ?�색
+        // 현재 별칭에 해당하는 테이블 설정을 찾습니다.
         Map<String, Object> currentStruct = null;
         for (Object sObj : structs) {
             Map<String, Object> candidate = (Map<String, Object>) sObj;
@@ -272,8 +272,8 @@ public class ExcelUploadEngineService {
         Map<?, ?> aliasMap = (Map<?, ?>) allMaps.get(currentAlias);
         if (aliasMap == null) aliasMap = new java.util.LinkedHashMap<>();
 
-        // ?�?� ?�데?�트 ??컬럼 ?�싱 ?�?�
-        // struct??"upsert_keys": ["col1","col2"] ?�태�?지??
+        // UPSERT 키 컬럼 목록을 읽습니다.
+        // 테이블 설정의 "upsert_keys"는 ["col1", "col2"] 형태의 목록입니다.
         List<String> upsertKeys = new ArrayList<>();
         Object upsertKeysObj = currentStruct.get("upsert_keys");
         if (upsertKeysObj instanceof List) {
@@ -284,7 +284,7 @@ public class ExcelUploadEngineService {
         }
         boolean isUpsertMode = !upsertKeys.isEmpty();
 
-        // ?�?� ?�규 PK 채번 ?�?�
+        // 신규 레코드에 사용할 PK를 채번합니다.
         Map<String, Object> data = new HashMap<>();
         String newId = "", entityId = (String) currentStruct.get("ent_id");
         if (entityId == null || entityId.trim().isEmpty()) {
@@ -320,11 +320,11 @@ public class ExcelUploadEngineService {
             } catch (Throwable ukEx) {
                 log.error("[ExcelUpload] UniqueKey 채번 실패 - PK 생성 불가: {}", ukEx.getMessage());
                 throw new Exception("PK 채번 오류: " + ukEx.getMessage());
-                // ???�기??throw???��? - ?�별 catch(Exception rowEx)?�서 ?��? ?�별 ?�류�??�시??
+                // 채번 오류는 호출부에서 해당 엑셀 행의 오류로 기록합니다.
             }
         }
 
-        // ?�?� 컬럼 매핑 처리 ?�?�
+        // 엑셀 셀과 시스템 값을 대상 컬럼에 매핑합니다.
         for (Map.Entry<?, ?> entry : aliasMap.entrySet()) {
             String dbCol    = (String) entry.getKey();
             String mappingVal = String.valueOf(entry.getValue());
@@ -371,11 +371,11 @@ public class ExcelUploadEngineService {
             }
         }
 
-        // ?�?� PK / FK ?�팅 ?�?�
+        // 현재 레코드의 PK와 부모 레코드를 참조하는 FK를 설정합니다.
         String pkCol = (String) currentStruct.get("pk_col");
         if (pkCol != null && !pkCol.trim().isEmpty()) {
             if (!isValidSqlIdentifier(pkCol)) throw new Exception("Invalid PK column: [" + pkCol + "]");
-            // upsert 모드????PK??UPDATE 분기?�서 ?�용 ????(??채번 불필??
+            // UPSERT에서는 기존 행의 키를 유지하기 위해 신규 INSERT 분기에서만 채번값을 PK에 넣습니다.
             if (!isUpsertMode) {
                 data.put(pkCol, newId);
             }
@@ -397,7 +397,7 @@ public class ExcelUploadEngineService {
             cascadeRecordId = resolveExistingRecordId(conn, tableName, pkCol, upsertKeys, data);
         }
 
-        // ?�?� 컬럼 ?�약 ?�전 검�?(DB ?�송 ??모든 ?�류 컬럼 ?��?) ?�?�?�?�?�?�?�?�?�?�?�?�?�?�
+        // DB에 배치를 보내기 전에 컬럼 제약을 확인하고 오류를 모읍니다.
         if (!data.isEmpty()) {
             Map<String, Object> colConstraints = (Map<String, Object>) psCache.get("_COL_CONSTRAINTS_:" + tableName);
             if (colConstraints == null) {
@@ -416,11 +416,11 @@ public class ExcelUploadEngineService {
             List<String> colErrors = new ArrayList<>();
             for (Map.Entry<String, Object> entry : data.entrySet()) {
                 String colLower = entry.getKey().toLowerCase();
-                // String.length() = Java 문자 ??(character count, not bytes)
-                // colLengths??maxLen??getPrecision() 기�? character count
+                // String.length()는 바이트 수가 아닌 UTF-16 코드 단위 수를 반환합니다.
+                // 최대 길이는 메타데이터의 getPrecision() 값을 사용합니다.
                 String val = entry.getValue() == null ? "" : String.valueOf(entry.getValue()).trim();
 
-                // 길이 초과 검??(문자 ??기�?)
+                // 값의 문자열 길이가 컬럼의 최대 길이를 넘는지 확인합니다.
                 if (colLengths != null) {
                     Integer maxLen = colLengths.get(colLower);
                     if (maxLen != null && maxLen > 0 && val.length() > maxLen) {
@@ -428,7 +428,7 @@ public class ExcelUploadEngineService {
                         colErrors.add(entry.getKey() + ":길이초과(최대" + maxLen + "자,입력" + val.length() + "자)");
                     }
                 }
-                // NOT NULL 검??(PK/FK 컬럼?� ?�스???�성?��?�??�외)
+                // NOT NULL 컬럼의 빈 값을 검사합니다. PK와 FK는 자동 설정 대상이므로 제외합니다.
                 if (colNotNulls != null && colNotNulls.contains(colLower)) {
                     boolean isPkOrFk = colLower.equals(
                             currentStruct.get("pk_col") != null ? ((String)currentStruct.get("pk_col")).toLowerCase() : "__none__")
@@ -447,12 +447,12 @@ public class ExcelUploadEngineService {
         }
 
 
-        // ?�?� UPSERT 분기 처리 ?�?�
+        // UPSERT 여부와 기존 행 존재 여부에 따라 INSERT 또는 UPDATE를 준비합니다.
         if (!data.isEmpty()) {
 
             if (isUpsertMode) {
                 if (recordExists) {
-                    // ?�?�?� UPDATE 경로 ?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�
+                    // 기존 레코드 UPDATE
                     String updCacheKey = "UPD::" + tableName + "::" + currentAlias + "::" + (keepEmptyValues ? "KEEP_EMPTY" : "OVERWRITE");
                     PreparedStatement updPs = (PreparedStatement) psCache.get(updCacheKey);
                     List<String> updParamOrder = sqlParamOrderCache.get(updCacheKey);
@@ -493,7 +493,7 @@ public class ExcelUploadEngineService {
                             data, numericColumns, keepEmptyValues, row, psCache, cascadeRecordId, ukeyObj);
                     updPs.addBatch();
 
-                    // 배치 ?�래커에 UPDATE ???�록
+                    // 배치 트래커에 UPDATE 대상 엑셀 행을 등록합니다.
                     Map<String, List<org.apache.poi.ss.usermodel.Row>> batchTracker =
                         (Map<String, List<org.apache.poi.ss.usermodel.Row>>) psCache.get("_BATCH_TRACKER_");
                     if (batchTracker == null) {
@@ -521,8 +521,8 @@ public class ExcelUploadEngineService {
                     log.info("[ExcelUpload][UPDATE] 레코드 업데이트 배치 등록 완료 (키: {})", upsertKeys);
 
                 } else {
-                    // ?�?�?� INSERT 경로 (?�규) ?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�
-                    // ?�규 INSERT ?�에??PK 채번�??�팅
+                    // 신규 레코드 INSERT
+                    // 신규 INSERT에 사용할 PK에 채번값을 넣습니다.
                     if (pkCol != null && !pkCol.trim().isEmpty()) {
                         data.put(pkCol, newId);
                     }
@@ -531,16 +531,16 @@ public class ExcelUploadEngineService {
                 }
 
             } else {
-                // ?�?�?� ?�수 INSERT 경로 (기존 ?�작) ?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�
+                // UPSERT 키가 없는 경우 INSERT 배치에 추가합니다.
                 addInsertBatch(conn, tableName, currentAlias, pkCol, newId, data, metaMap, psCache, sqlParamOrderCache, row);
             }
 
-            // ?�시 ???�이�?기록 (INSERT ?�에�??��? ?�음)
+            // 일반 INSERT에서 임시 키 테이블에 대상 레코드의 PK를 기록합니다.
             if (!isUpsertMode && pkCol != null && !pkCol.trim().isEmpty() && newId != null && !newId.trim().isEmpty()) {
                 repository.insertTempUploadKey(conn, currentAlias, tableName, pkCol, newId, psCache);
             }
 
-            // Row-SQL 배치 추�?
+            // Row-SQL 토큰을 치환하고 실행할 SQL을 배치에 추가합니다.
             if (rowSqls != null && !rowSqls.isEmpty()) {
                 Map<String, String> tokens = new HashMap<>();
                 tokens.put("ALIAS",     currentAlias);
@@ -579,7 +579,7 @@ public class ExcelUploadEngineService {
             }
         }
 
-        // ?�?� ?�식 구조 ?��? 처리 ?�?�
+        // 현재 테이블의 PK를 부모 키로 전달해 하위 테이블을 재귀 처리합니다.
         for (Object sObj : structs) {
             Map<String, Object> s = (Map<String, Object>) sObj;
             if (currentAlias.equals(s.get("parent"))) {
@@ -618,7 +618,7 @@ public class ExcelUploadEngineService {
     }
 
     /**
-     * [?��? ?�퍼] INSERT 배치????추�? (공통??
+     * 데이터를 공통 INSERT 배치에 추가합니다.
      */
     @SuppressWarnings("unchecked")
     private void addInsertBatch(
@@ -660,7 +660,7 @@ public class ExcelUploadEngineService {
         logPreparedSql(getCachedSqlText(psCache, cacheKey), insertLogParams);
         ps.addBatch();
 
-        // Row 추적 (배치 ?�류 ?�별??
+        // 배치 오류를 엑셀 행과 연결할 수 있도록 원본 행을 기록합니다.
         Map<String, List<org.apache.poi.ss.usermodel.Row>> batchTracker =
             (Map<String, List<org.apache.poi.ss.usermodel.Row>>) psCache.get("_BATCH_TRACKER_");
         if (batchTracker == null) {
@@ -673,9 +673,9 @@ public class ExcelUploadEngineService {
     }
 
     /**
-     * [?�규] DB???�당 ??값으�??�코?��? 존재?�는지 ?�인?�니??
-     * 존재 ?�인??PreparedStatement??"_CHK_" ?�두?�로 캐싱?�여
-     * flushBatch ??배치 ?�행 ?�?�에???�외?�니??
+     * UPSERT 키와 일치하는 레코드가 DB에 있는지 확인합니다.
+     * 존재 확인용 PreparedStatement는 "_CHK_" 접두사로 캐싱합니다.
+     * flushBatch에서 해당 문장을 배치 실행 대상에서 제외합니다.
      */
     private Map<String, Object> buildUpdateAudit(
             Connection conn, String tableName, List<String> upsertKeys,
@@ -902,7 +902,7 @@ public class ExcelUploadEngineService {
             List<String> keyCols, Map<String, Object> data,
             Map<String, Object> psCache
     ) {
-        // ??컬럼 �??�나?�도 값이 ?�으�?존재 ?�인 불�? ??INSERT�?처리
+        // UPSERT 키가 하나라도 비어 있으면 기존 행을 조회할 수 없어 신규 INSERT로 처리합니다.
         for (String keyCol : keyCols) {
             Object val = data.get(keyCol);
             if (val == null || String.valueOf(val).trim().isEmpty()) {
@@ -911,7 +911,7 @@ public class ExcelUploadEngineService {
             }
         }
 
-        // 캐시 ?? "_CHK_" ?�두????flushBatch?�서 ?�동 ?�외??
+        // 존재 확인용 문장에 배치 실행 제외용 접두사를 붙입니다.
         String chkKey = "_CHK_" + tableName + "_" + String.join("_", keyCols);
         try {
             PreparedStatement chkPs = (PreparedStatement) psCache.get(chkKey);
@@ -949,7 +949,7 @@ public class ExcelUploadEngineService {
     }
 
     // =====================================================================
-    // 2-1. ?�로????검�??�용 (DB ?�???�음)
+    // 2-1. 업로드 사전 검증
     // =====================================================================
     @SuppressWarnings("unchecked")
     public void validateCascadeRow(
@@ -1111,7 +1111,7 @@ public class ExcelUploadEngineService {
     }
 
     // =====================================================================
-    // 3. Batch ?�행 / 캐시 ?�리
+    // 3. 배치 실행 및 캐시 정리
     // =====================================================================
 
     @SuppressWarnings("unchecked")
@@ -1120,7 +1120,7 @@ public class ExcelUploadEngineService {
             Map<String, Object> psCache,
             List<org.apache.poi.ss.usermodel.Row> errorRows,
             List<String> errorMsgs,
-            int[] counters  // [0]=?�공 증분, [1]=?�패 증분
+            int[] counters  // [0] 성공 건수, [1] 실패 건수 누적
     ) throws Exception {
         Map<String, List<org.apache.poi.ss.usermodel.Row>> batchTracker =
             (Map<String, List<org.apache.poi.ss.usermodel.Row>>) psCache.get("_BATCH_TRACKER_");
@@ -1130,10 +1130,10 @@ public class ExcelUploadEngineService {
         for (Map.Entry<String, Object> entry : psCache.entrySet()) {
             String key = entry.getKey();
 
-            // "_CHK_" ?�두???�는 존재 ?�인??PS ??배치 ?�행 ?�외
+            // "_CHK_" 접두사는 존재 확인용 문장이므로 배치 실행에서 제외합니다.
             if (key.startsWith("_CHK_")) continue;
 
-            // 기�? ?��? 캐시 ???�외 (기존 ?�작 ?��?)
+            // 임시 키 배치만 이 루프에서 실행하고, 나머지 내부 항목과 Row-SQL은 건너뜁니다.
             if (key.startsWith("_") && !"_TMP_KEY_PS_".equals(key)) continue;
 
             Object obj = entry.getValue();
@@ -1152,7 +1152,7 @@ public class ExcelUploadEngineService {
                     continue;
                 }
 
-                // UPD:: ?�두???��?�?INSERT/UPDATE 구분 로그 출력
+                // UPD:: 접두사로 UPDATE 배치 여부를 구분합니다.
                 boolean isUpdateBatch = key.startsWith("UPD::");
 
                 try {
@@ -1171,17 +1171,17 @@ public class ExcelUploadEngineService {
                         for (int idx = 0; idx < trackedRows.size(); idx++) {
                             if (idx < updateCounts.length) {
                                 if (updateCounts[idx] == Statement.EXECUTE_FAILED) {
-                                    // 명확???�패
+                                    // 드라이버가 실패를 명시한 행입니다.
                                     counters[1]++;
                                     errorRows.add(trackedRows.get(idx));
                                     errorMsgs.add(batchType + " 배치 실패: " + bue.getMessage());
                                     log.error("[ExcelUpload] 배치 내 {}번째 행 실패 (EXECUTE_FAILED): {}", idx + 1, bue.getMessage());
                                 } else {
-                                    // SUCCESS_NO_INFO(-2) ?�함, 0 초과 ???�공?�로 처리
+                                    // 실패로 표시되지 않은 결과는 성공으로 집계합니다. 영향 행이 0건이거나 건수를 알 수 없는 결과도 포함합니다.
                                     counters[0]++;
                                 }
                             } else {
-                                // updateCounts 배열 범위 �????�라?�버가 중단?�여 미실?�된 ??
+                                // 결과 배열에 없는 항목은 배치가 중단되어 실행되지 않은 행입니다.
                                 counters[1]++;
                                 errorRows.add(trackedRows.get(idx));
                                 errorMsgs.add(batchType + " 배치 선행 오류로 취소 (미실행): " + bue.getMessage());
@@ -1189,9 +1189,9 @@ public class ExcelUploadEngineService {
                             }
                         }
                     } else {
-                        // ??[Fix] trackedRows==null: ???�정?� 불�??��?�?카운??메시지??기록
+                        // 원본 행을 특정할 수 없으면 실패 건수와 메시지만 기록합니다.
                         counters[1]++;
-                        errorRows.add(null); // null placeholder - failedRowMsgMap 루프?�서 null 체크??
+                        errorRows.add(null); // 호출부에서 원본 행을 알 수 없는 오류를 구분하도록 null을 저장합니다.
                         errorMsgs.add("배치 실패 (행 특정 불가): " + bue.getMessage());
                         log.error("[ExcelUpload] 배치 오류 (Row 추적 없음): {}", bue.getMessage());
                     }
@@ -1209,7 +1209,7 @@ public class ExcelUploadEngineService {
                             errorMsgs.add("배치 실행 오류: " + errMsg);
                         }
                     } else {
-                        // ??[Fix] trackedRows==null: ???�정 불�??��?�?카운??메시지 기록
+                        // 원본 행을 특정할 수 없으면 실패 건수와 메시지만 기록합니다.
                         counters[1]++;
                         errorRows.add(null); // null placeholder
                         errorMsgs.add("배치 실행 오류 (행 특정 불가): " + errMsg);
@@ -1286,7 +1286,7 @@ public class ExcelUploadEngineService {
     }
 
     // =====================================================================
-    // 4. SQL ?�틸
+    // 4. SQL 생성 및 토큰 치환
     // =====================================================================
 
     public Object[] makeInsertSql(String tableName, Map<String, Object> data, Set<String> numericColumns) throws Exception {
@@ -1309,12 +1309,12 @@ public class ExcelUploadEngineService {
     }
 
     /**
-     * [?�규] UPDATE SQL ?�성
-     * SET: upsertKeys�??�외???�머지 컬럼
+     * UPDATE 문과 바인딩 순서를 생성합니다.
+     * UPSERT 키를 WHERE 조건으로 사용하고 나머지 컬럼을 SET 대상으로 삼습니다.
      * WHERE: upsertKeys 컬럼
      *
-     * @return Object[]{sql문자?? paramOrder(List<String>)}
-     *         paramOrder = [SET 컬럼??..] + [WHERE 컬럼??..]
+     * @return SQL 문자열과 파라미터 순서 목록을 담은 배열
+     *         목록에는 SET 컬럼과 WHERE 컬럼이 순서대로 들어갑니다.
      */
     public Object[] makeUpdateSql(String tableName, Map<String, Object> data,
                                    List<String> upsertKeys, Set<String> numericColumns,
@@ -1324,11 +1324,11 @@ public class ExcelUploadEngineService {
         StringBuilder setSb = new StringBuilder();
         List<String> paramOrder = new ArrayList<>();
 
-        // SET ?? upsertKeys �?pk_col???�외??컬럼
+        // SET 절에는 UPSERT 키를 제외한 컬럼을 넣습니다.
         boolean firstSet = true;
         for (Map.Entry<String, Object> entry : data.entrySet()) {
             String col = entry.getKey();
-            if (upsertKeys.contains(col)) continue;     // WHERE ?�는 SET?�서 ?�외
+            if (upsertKeys.contains(col)) continue;     // WHERE 조건에 사용하는 UPSERT 키는 SET 절에서 제외합니다.
             if (!isValidSqlIdentifier(col)) throw new Exception("Invalid column: " + col);
             if (!firstSet) setSb.append(", ");
             if (keepEmptyValues) {
@@ -1344,14 +1344,14 @@ public class ExcelUploadEngineService {
             throw new Exception("UPDATE 대상 SET 컬럼이 없습니다. upsert_keys 외에 매핑된 컬럼이 있어야 합니다.");
         }
 
-        // WHERE ??
+        // UPSERT 키로 WHERE 절을 구성합니다.
         StringBuilder whereSb = new StringBuilder();
         for (int i = 0; i < upsertKeys.size(); i++) {
             String col = upsertKeys.get(i);
             if (!isValidSqlIdentifier(col)) throw new Exception("Invalid upsert key column: " + col);
             if (i > 0) whereSb.append(" AND ");
             whereSb.append(col).append(" = ?");
-            paramOrder.add(col);  // WHERE ?�라미터??SET ?�라미터 ?�에 ?�치
+            paramOrder.add(col);  // WHERE 절 파라미터를 SET 절 파라미터 뒤에 추가합니다.
         }
 
         String sql = "UPDATE " + tableName + " SET " + setSb + " WHERE " + whereSb;
@@ -1388,12 +1388,12 @@ public class ExcelUploadEngineService {
     }
 
     // =====================================================================
-    // 5. ?�류 리포???�성
+    // 5. 오류 리포트 생성
     // =====================================================================
 
     /**
-     * DB ?�류 메시지?�서 문제가 ??컬럼명을 ?�나 추출?�니?? (?�위 ?�환??
-     * ?��??�으�?extractAllErrorColumnNames�??�출?�니??
+     * DB 오류 메시지에서 첫 번째 오류 컬럼명을 반환합니다.
+     * 여러 컬럼명이 필요하면 extractAllErrorColumnNames를 사용합니다.
      */
     public String extractErrorColumnName(String msg) {
         List<String> cols = extractAllErrorColumnNames(msg);
@@ -1401,10 +1401,10 @@ public class ExcelUploadEngineService {
     }
 
     /**
-     * DB ?�류 메시지?�서 문제가 ??컬럼�?목록 ?�체�?추출?�니??
+     * DB 오류 메시지에서 식별 가능한 오류 컬럼명을 추출합니다.
      *
-     * 지???�턴:
-     *   [MULTI_COL] col1:길이초과(...)|col2:?�수값누?? ???�전 검�??�류
+     * 지원하는 오류 메시지 예시
+     *   [MULTI_COL] col1:길이초과(...)|col2:NOT_NULL — 업로드 사전 검증에서 생성한 오류
      *   MySQL  - Column 'col' cannot be null
      *   MySQL  - Data too long for column 'col'
      *   MySQL  - Incorrect integer/datetime value: '...' for column 'col' at row N
@@ -1416,7 +1416,7 @@ public class ExcelUploadEngineService {
         if (msg == null) return Collections.emptyList();
         List<String> result = new ArrayList<>();
 
-        // ?�?� [MULTI_COL] col1:길이초과(...)|col2:?�수값누???�식 ?�?�
+        // 사전 검증 오류의 [MULTI_COL] 목록에서 각 컬럼명을 추출합니다.
         if (msg.startsWith("[MULTI_COL]")) {
             String body = msg.substring("[MULTI_COL]".length()).trim();
             for (String part : body.split("\\|")) {
@@ -1462,8 +1462,8 @@ public class ExcelUploadEngineService {
     }
 
     /**
-     * ?�스???�류 메시지�??�용??친화?�인 ?�내문으�?변?�합?�다.
-     * @return String[2] ??[0] ?�반 ?�내 메시지, [1] ?�결 방법
+     * 시스템 오류 메시지를 사용자가 읽을 수 있는 안내로 바꿉니다.
+     * @return [0] 오류 원인 안내, [1] 해결 방법
      */
     public String[] translateErrorForReport(String msg) {
         if (msg == null || msg.trim().isEmpty()) {
@@ -1471,7 +1471,7 @@ public class ExcelUploadEngineService {
         }
         String friendly, solution;
 
-        // ?�?� [MULTI_COL] ?�전 검�??�류 (길이초과 / ?�수값누???? ?�?�?�?�?�?�?�?�?�?�?�?�?�?�
+        // 사전 검증의 [MULTI_COL] 오류를 컬럼별 길이 초과 및 필수값 누락으로 분류합니다.
         if (msg.startsWith("[MULTI_COL]")) {
             String body = msg.substring("[MULTI_COL]".length()).trim();
             StringBuilder detail = new StringBuilder();
@@ -1534,11 +1534,11 @@ public class ExcelUploadEngineService {
     }
 
     /**
-     * ?�류 ?�들???��? ?��? 리포???�일 ?�성 ???�일�?반환
+     * 오류가 발생한 행으로 엑셀 리포트를 만들고 파일명을 반환합니다.
      *
-     * 변�??�항:
-     *   - "?�류 발생 컬럼�? 컬럼 ?�거
-     *   - [MULTI_COL] ?�함 모든 ?�류 컬럼??빨간 박스 강조 (?�중 ?� 지??
+     * 리포트는 원본 데이터에 오류 원인, 해결 방법, 시스템 메시지 열을 덧붙입니다.
+     * 오류 컬럼은 원본 데이터 셀에 표시합니다.
+     * [MULTI_COL] 오류가 여러 컬럼을 가리키면 해당 셀을 모두 강조합니다.
      */
     public String buildErrorReport(
             String jobId,
@@ -1555,7 +1555,7 @@ public class ExcelUploadEngineService {
             errWb = createNewXlsxWorkbook();
             org.apache.poi.ss.usermodel.Sheet errSheet = errWb.createSheet("오류_목록");
 
-            // ?��????�의
+            // 헤더와 데이터, 행 번호에 적용할 셀 스타일을 준비합니다.
             org.apache.poi.ss.usermodel.CellStyle headerStyle     = createHeaderStyle(errWb, false);
             org.apache.poi.ss.usermodel.CellStyle metaHeaderStyle = createHeaderStyle(errWb, true);
             org.apache.poi.ss.usermodel.CellStyle wrapStyle       = createWrapStyle(errWb);
@@ -1564,7 +1564,7 @@ public class ExcelUploadEngineService {
             org.apache.poi.ss.usermodel.Row origHeaderRow = sheet.getRow(headerIdx);
             int lastCol = (origHeaderRow != null) ? origHeaderRow.getLastCellNum() : 0;
 
-            // ?�더 컬럼�????�덱??�?(?�류 컬럼 ?� 강조???�용)
+            // 오류 컬럼을 표시할 때 사용할 헤더명과 열 인덱스의 매핑을 만듭니다.
             Map<String, Integer> headerColMap = new java.util.HashMap<>();
             if (origHeaderRow != null) {
                 for (int c = 0; c < lastCol; c++) {
@@ -1576,9 +1576,9 @@ public class ExcelUploadEngineService {
                 }
             }
 
-            // ??DB 컬럼�????�류 리포?????�덱????��??�?구성
-// allMaps 구조: { alias: { dbCol: "?��?컬럼?�덱?? } }
-// ?�류 리포?�에??col 0 = ?�번?? ?�이?�는 col 1부?�이므�?excelColIdx + 1
+            // DB 컬럼명을 오류 리포트의 열 인덱스에 연결합니다.
+// allMaps 구조는 { 별칭: { DB 컬럼명: 매핑 값 } }입니다.
+// 리포트의 첫 열은 행 번호이므로 원본 엑셀 열 인덱스에 1을 더합니다.
 Map<String, Integer> dbColToReportColIdx = new java.util.HashMap<>();
 if (allMaps != null) {
     for (Map.Entry<?, ?> aliasEntry : allMaps.entrySet()) {
@@ -1589,34 +1589,34 @@ if (allMaps != null) {
             String mappingVal = String.valueOf(colEntry.getValue()).trim();
             int excelColIdx  = -1;
             try {
-                // ?�순 ?�자 ???��? 컬럼 ?�덱??
+                // 일반 매핑의 숫자는 원본 엑셀 열 인덱스입니다.
                 excelColIdx = Integer.parseInt(mappingVal);
             } catch (NumberFormatException ignore) {
-                // _REPLACE_:idx:rules ?�는 _UNIQUE_:idx ?�식
+                // 치환 및 중복 방지 매핑에서는 토큰에서 원본 열 인덱스를 읽습니다.
                 if (mappingVal.startsWith("_REPLACE_:") || mappingVal.startsWith("_UNIQUE_:")) {
                     try {
                         excelColIdx = Integer.parseInt(mappingVal.split(":", 3)[1]);
                     } catch (Throwable ig) {}
                 }
-                // _AUTO_SEQ_, _FIXED_: ???��? 컬럼 ?�음 ??skip
+                // 자동 채번이나 고정값 매핑에는 원본 엑셀 열이 없습니다.
             }
             if (excelColIdx >= 0) {
-                dbColToReportColIdx.put(dbCol, excelColIdx + 1); // +1: col 0 = ?�번??
+                dbColToReportColIdx.put(dbCol, excelColIdx + 1); // 첫 열은 행 번호이므로 원본 열 인덱스에 1을 더합니다.
             }
         }
     }
 }
 
-            // ?�류 ?� 강조 ?��???(빨간 ?�두�?+ ?�한 빨간 배경)
+            // 빨간 테두리와 연한 빨간 배경으로 오류 셀을 강조합니다.
             org.apache.poi.ss.usermodel.CellStyle errorCellStyle = errWb.createCellStyle();
             try {
-                // 글�? 굵게 + 진한 빨간??
+                // 굵은 글꼴과 진한 빨간색을 적용합니다.
                 org.apache.poi.ss.usermodel.Font errFont = errWb.createFont();
                 errFont.setBold(true);
                 try { errFont.setColor(org.apache.poi.ss.usermodel.IndexedColors.DARK_RED.getIndex()); } catch (Throwable ignore) {}
                 errorCellStyle.setFont(errFont);
 
-                // 배경: ?�한 빨간??(FFC8C8)
+                // 오류 셀 배경에 연한 빨간색(FFC8C8)을 적용합니다.
                 try {
                     org.apache.poi.xssf.usermodel.XSSFCellStyle xStyle = (org.apache.poi.xssf.usermodel.XSSFCellStyle) errorCellStyle;
                     xStyle.setFillForegroundColor(new org.apache.poi.xssf.usermodel.XSSFColor(new byte[]{(byte)0xFF,(byte)0xC8,(byte)0xC8}, null));
@@ -1626,7 +1626,7 @@ if (allMaps != null) {
                     errorCellStyle.setFillPattern(org.apache.poi.ss.usermodel.FillPatternType.SOLID_FOREGROUND);
                 }
 
-                // ?�두�? 4방향 모두 ?�꺼??빨간 ?�두�?(MEDIUM)
+                // 셀의 네 변에 중간 굵기의 빨간 테두리를 적용합니다.
                 try {
                     org.apache.poi.xssf.usermodel.XSSFCellStyle xStyle = (org.apache.poi.xssf.usermodel.XSSFCellStyle) errorCellStyle;
                     org.apache.poi.xssf.usermodel.XSSFColor red = new org.apache.poi.xssf.usermodel.XSSFColor(new byte[]{(byte)0xDC,(byte)0x14,(byte)0x3C}, null);
@@ -1653,12 +1653,12 @@ if (allMaps != null) {
                 errorCellStyle.setVerticalAlignment(org.apache.poi.ss.usermodel.VerticalAlignment.CENTER);
             } catch (Throwable ignore) {}
 
-            // ?�?� ?�더 ??구성 ?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�
-            // col 0       : ?��? ??번호 (주황??
-            // col 1~lastCol : ?�본 ?�이??컬럼 (?�색)
-            // col lastCol+1 : ?�류 ?�인 (?�반 ?�내) (주황?? ??"?�류 발생 컬럼�? ?�거??
-            // col lastCol+2 : ?�결 방법 (주황??
-            // col lastCol+3 : ?�스???�류 메시지 (주황??
+            // 오류 리포트의 헤더 구성을 정의합니다.
+            // 인덱스 0은 원본 엑셀 행 번호입니다.
+            // 인덱스 1부터 lastCol까지는 원본 데이터입니다.
+            // lastCol + 1은 오류 원인 안내입니다.
+            // lastCol + 2는 해결 방법입니다.
+            // lastCol + 3은 시스템 오류 메시지입니다.
             int colFriendly = lastCol + 1;
             int colSolution = lastCol + 2;
             int colSystem   = lastCol + 3;
@@ -1689,7 +1689,7 @@ if (allMaps != null) {
             hSystem.setCellValue("시스템 오류 메시지 (개발자용)");
             try { hSystem.setCellStyle(metaHeaderStyle); } catch (Throwable ignore) {}
 
-            // ?�?� ?�류 ?�이????기록 ?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�
+            // 오류 행을 리포트에 기록합니다.
             for (int r = 0; r < errorRows.size(); r++) {
                 org.apache.poi.ss.usermodel.Row oldRow = errorRows.get(r);
                 org.apache.poi.ss.usermodel.Row newRow = errSheet.createRow(r + 1);
@@ -1700,7 +1700,7 @@ if (allMaps != null) {
                 cellRowNum.setCellValue(lineNo > 0 ? String.valueOf(lineNo) : "?");
                 try { cellRowNum.setCellStyle(rowNumStyle); } catch (Throwable ignore) {}
 
-                // ?�본 ?�이???� 복사
+                // 원본 엑셀 행의 데이터를 복사합니다.
                 for (int c = 0; c < lastCol; c++) {
                     org.apache.poi.ss.usermodel.Cell oldCell = (oldRow != null) ? oldRow.getCell(c) : null;
                     org.apache.poi.ss.usermodel.Cell newCell = newRow.createCell(c + 1);
@@ -1709,18 +1709,18 @@ if (allMaps != null) {
 
                 String rawMsg = errorMsgs.get(r);
 
-                // ???�류 컬럼 ?�체 추출 ???�당 ?� 모두 빨간 박스 강조
+                // 오류가 있는 컬럼을 모두 찾아 해당 셀을 강조합니다.
    List<String> errColNames = extractAllErrorColumnNames(rawMsg);
 for (String errColName : errColNames) {
     String key = errColName.toLowerCase();
 
-    // 1?�위: DB 컬럼명으�?직접 매핑 (cm_reg_dttm ?????�덱??
+    // 먼저 DB 컬럼명으로 리포트의 열 인덱스를 찾습니다.
     Integer reportColIdx = dbColToReportColIdx.get(key);
 
-    // 2?�위 ?�백: ?�더 ?�시명으�?매핑 (?? "?�록?? ?????�덱??
+    // 컬럼 매핑이 없으면 원본 엑셀의 헤더명으로 찾습니다.
     if (reportColIdx == null) {
         Integer hIdx = headerColMap.get(key);
-        if (hIdx != null) reportColIdx = hIdx + 1; // +1: col 0 = ?�번??
+        if (hIdx != null) reportColIdx = hIdx + 1; // 첫 열은 행 번호이므로 헤더 인덱스에 1을 더합니다.
     }
 
     if (reportColIdx != null && reportColIdx >= 1 && reportColIdx <= lastCol) {
@@ -1730,7 +1730,7 @@ for (String errColName : errColNames) {
     }
 }
 
-                // ?�류 ?�인 / ?�결 방법 / ?�스??메시지 기록
+                // 오류 원인, 해결 방법, 시스템 메시지를 기록합니다.
                 String[] translated = translateErrorForReport(rawMsg);
 
                 org.apache.poi.ss.usermodel.Cell cellFriendly = newRow.createCell(colFriendly);
@@ -1746,12 +1746,12 @@ for (String errColName : errColNames) {
                 try { cellSystem.setCellStyle(wrapStyle); } catch (Throwable ignore) {}
             }
 
-            // ?�?� ???�비 조정 ?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�?�
-            errSheet.setColumnWidth(0, 14 * 256);                       // ?�번??
-            for (int c = 1; c <= lastCol; c++) errSheet.setColumnWidth(c, 20 * 256); // ?�이??
-            errSheet.setColumnWidth(colFriendly, 45 * 256);             // ?�류 ?�인
-            errSheet.setColumnWidth(colSolution, 55 * 256);             // ?�결 방법
-            errSheet.setColumnWidth(colSystem,   65 * 256);             // ?�스??메시지
+            // 리포트 항목에 맞춰 열 너비를 조정합니다.
+            errSheet.setColumnWidth(0, 14 * 256);                       // 엑셀 행 번호
+            for (int c = 1; c <= lastCol; c++) errSheet.setColumnWidth(c, 20 * 256); // 원본 데이터
+            errSheet.setColumnWidth(colFriendly, 45 * 256);             // 오류 원인
+            errSheet.setColumnWidth(colSolution, 55 * 256);             // 해결 방법
+            errSheet.setColumnWidth(colSystem,   65 * 256);             // 시스템 오류 메시지
 
             errFileName = "ERR_" + (jobId != null ? jobId : UUID.randomUUID().toString()) + ".xlsx";
             java.io.File errFile = new java.io.File(getSampleFileDir(), errFileName);
@@ -1767,7 +1767,7 @@ for (String errColName : errColNames) {
     }
 
     // =====================================================================
-    // 6. JSON ?�싱
+    // 6. JSON 파싱
     // =====================================================================
 
     public Object parseJson(String jsonStr) throws Exception {
@@ -1792,7 +1792,7 @@ for (String errColName : errColNames) {
         return new LiteJsonParser(jsonStr).parse();
     }
 
-    /** 경량 JSON ?�서 (Jackson/Nashorn 모두 ?�는 ?�경 ?�백) */
+    /** Jackson과 Nashorn을 사용할 수 없는 환경을 위한 경량 JSON 파서입니다. */
     public static class LiteJsonParser {
         private int pos = 0;
         private final String s;
@@ -1876,7 +1876,7 @@ for (String errColName : errColNames) {
     }
 
     // =====================================================================
-    // 7. 공통 문자???�일 ?�틸
+    // 7. 공통 문자열 유틸리티
     // =====================================================================
 
     public String decodeSafeBase64(String encoded) {
@@ -1948,7 +1948,7 @@ for (String errColName : errColNames) {
     }
 
     // =====================================================================
-    // 8. ?��? ?��????�퍼 (?�류 리포?�용)
+    // 8. 오류 리포트 셀 스타일
     // =====================================================================
 
     private org.apache.poi.ss.usermodel.CellStyle createHeaderStyle(org.apache.poi.ss.usermodel.Workbook wb, boolean isMeta) {

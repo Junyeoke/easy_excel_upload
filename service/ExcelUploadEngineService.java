@@ -1134,7 +1134,7 @@ public class ExcelUploadEngineService {
             if (key.startsWith("_CHK_")) continue;
 
             // 기�? ?��? 캐시 ???�외 (기존 ?�작 ?��?)
-            if (key.startsWith("_") && !key.equals("_TMP_KEY_PS_") && !key.equals("_ROW_SQL_STMT_")) continue;
+            if (key.startsWith("_") && !"_TMP_KEY_PS_".equals(key)) continue;
 
             Object obj = entry.getValue();
             List<org.apache.poi.ss.usermodel.Row> trackedRows = (batchTracker != null) ? batchTracker.get(key) : null;
@@ -1217,20 +1217,36 @@ public class ExcelUploadEngineService {
                     }
                 }
 
-            } else if (obj instanceof Statement) {
-                try {
-                    ((Statement) obj).executeBatch();
-                }
-                catch (Throwable e) {
-                    log.error("[ExcelUpload] Row-SQL Statement 배치 실행 오류 [{}]: {}", key, e.getMessage());
-                    counters[1]++;
-                    errorRows.addAll(trackedRows != null ? trackedRows : java.util.Collections.emptyList());
-                    errorMsgs.add("Row-SQL 배치 실행 오류: " + e.getMessage());
-                }
             }
 
             if (batchTracker != null) batchTracker.remove(key);
             if (auditTracker != null) auditTracker.remove(key);
+        }
+
+        // Row-SQL may reference records created by the INSERT/UPDATE batches above.
+        String rowSqlKey = "_ROW_SQL_STMT_";
+        Object rowSqlBatch = psCache.get(rowSqlKey);
+        if (rowSqlBatch instanceof Statement) {
+            try {
+                int[] updateCounts = ((Statement) rowSqlBatch).executeBatch();
+                int zeroCount = 0;
+                for (int updateCount : updateCounts) {
+                    if (updateCount == 0) zeroCount++;
+                }
+                if (updateCounts.length > 0) {
+                    log.info("[ExcelUpload] Row-SQL batch executed: {} statements, {} with zero affected rows",
+                            updateCounts.length, zeroCount);
+                }
+            } catch (Throwable e) {
+                log.error("[ExcelUpload] Row-SQL Statement 배치 실행 오류 [{}]: {}", rowSqlKey, e.getMessage());
+                counters[1]++;
+                List<org.apache.poi.ss.usermodel.Row> rows = batchTracker == null ? null : batchTracker.get(rowSqlKey);
+                if (rows != null) errorRows.addAll(rows);
+                errorMsgs.add("Row-SQL 배치 실행 오류: " + e.getMessage());
+            } finally {
+                if (batchTracker != null) batchTracker.remove(rowSqlKey);
+                if (auditTracker != null) auditTracker.remove(rowSqlKey);
+            }
         }
     }
 
